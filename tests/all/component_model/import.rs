@@ -1203,10 +1203,7 @@ fn use_types_across_component_boundaries() -> Result<()> {
 
 #[test]
 fn hostcall_fuel_limits_val() -> Result<()> {
-    let engine = super::engine();
-    let component = Component::new(
-        &engine,
-        r#"(component
+    let wat = r#"(component
             (import "hi" (func $hi (param "x" (list u8))))
             (core module $libc
                 (memory (export "memory") 10)
@@ -1229,18 +1226,28 @@ fn hostcall_fuel_limits_val() -> Result<()> {
                 (with "" (instance (export "hi" (func $hi))))
             ))
             (func (export "run") (canon lift (core func $i "run")))
-        )"#,
-    )?;
-    let mut store = Store::new(&engine, 0);
-    let mut linker = Linker::new(&engine);
-    linker.root().func_new("hi", |_, _, _, _| Ok(()))?;
-    let instance = linker.instantiate(&mut store, &component)?;
-    let run = instance.get_func(&mut store, "run").unwrap();
-    run.call(&mut store, &[], &mut [])?;
-
-    store.set_hostcall_fuel(100);
-    assert!(run.call(&mut store, &[], &mut []).is_err());
-
+        )"#;
+    for packed in [false, true] {
+        let engine = Engine::new(super::config().component_model_packed_lists(packed))?;
+        let component = Component::new(&engine, wat)?;
+        let mut store = Store::new(&engine, ());
+        let mut linker = Linker::new(&engine);
+        linker.root().func_new("hi", move |_, _, args, _| {
+            assert_eq!(matches!(args[0], Val::PackedList(_)), packed);
+            Ok(())
+        })?;
+        let instance = linker.instantiate(&mut store, &component)?;
+        let run = instance.get_func(&mut store, "run").unwrap();
+        let budget = 10 * 65536 * if packed { 1 } else { size_of::<Val>() };
+        store.set_hostcall_fuel(budget);
+        run.call(&mut store, &[], &mut [])?;
+        store.set_hostcall_fuel(budget - 1);
+        let err = run.call(&mut store, &[], &mut []).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<Trap>(),
+            Some(&Trap::HostcallFuelExhausted)
+        );
+    }
     Ok(())
 }
 

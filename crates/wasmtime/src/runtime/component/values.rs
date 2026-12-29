@@ -1,7 +1,7 @@
 use crate::ValRaw;
-use crate::component::ResourceAny;
 use crate::component::concurrent::{self, ErrorContext, FutureAny, StreamAny};
 use crate::component::func::{Lift, LiftContext, Lower, LowerContext, desc};
+use crate::component::{ResourceAny, Type};
 use crate::prelude::*;
 use core::mem::MaybeUninit;
 use core::slice::{Iter, IterMut};
@@ -92,6 +92,8 @@ pub enum Val {
     Char(char),
     String(String),
     List(Vec<Val>),
+    /// An alternative representation of [`Val::List`] in canonical ABI layout.
+    PackedList(PackedList),
     /// A map type represented as a list of key-value pairs.
     ///
     /// Entries are kept exactly as they appear in the canonical ABI list, in
@@ -112,6 +114,9 @@ pub enum Val {
     ErrorContext(ErrorContextAny),
     FixedLengthList(Vec<Val>),
 }
+
+mod packed;
+pub use packed::PackedList;
 
 impl Val {
     /// Deserialize a value of this type from core Wasm stack values.
@@ -463,14 +468,12 @@ impl Val {
                 Ok(())
             }
             (InterfaceType::String, _) => unexpected(ty, self),
-            (InterfaceType::List(ty), Val::List(values)) => {
-                let ty = &cx.types[ty];
-                let (ptr, len) = lower_list(cx, ty.element, values)?;
+            (InterfaceType::List(ty), _) => {
+                let (ptr, len) = lower_list(cx, cx.types[ty].element, self)?;
                 next_mut(dst).write(ValRaw::i64(ptr as i64));
                 next_mut(dst).write(ValRaw::i64(len as i64));
                 Ok(())
             }
-            (InterfaceType::List(_), _) => unexpected(ty, self),
             (InterfaceType::Map(ty), Val::Map(pairs)) => {
                 let map_ty = &cx.types[ty];
                 let (ptr, len) = lower_map(cx, map_ty, pairs)?;
@@ -609,15 +612,13 @@ impl Val {
                 value.linear_lower_to_memory(cx, ty, offset)
             }
             (InterfaceType::Borrow(_) | InterfaceType::Own(_), _) => unexpected(ty, self),
-            (InterfaceType::List(ty), Val::List(values)) => {
-                let ty = &cx.types[ty];
-                let (ptr, len) = lower_list(cx, ty.element, values)?;
+            (InterfaceType::List(ty), _) => {
+                let (ptr, len) = lower_list(cx, cx.types[ty].element, self)?;
                 // FIXME(#4311): needs memory64 handling
                 *cx.get(offset + 0) = u32::try_from(ptr).unwrap().to_le_bytes();
                 *cx.get(offset + 4) = u32::try_from(len).unwrap().to_le_bytes();
                 Ok(())
             }
-            (InterfaceType::List(_), _) => unexpected(ty, self),
             (InterfaceType::Map(ty_idx), Val::Map(values)) => {
                 let map_ty = &cx.types[ty_idx];
                 let (ptr, len) = lower_map(cx, map_ty, values)?;
@@ -749,7 +750,7 @@ impl Val {
             Val::Float32(_) => "f32",
             Val::Float64(_) => "f64",
             Val::Char(_) => "char",
-            Val::List(_) => "list",
+            Val::List(_) | Val::PackedList(_) => "list",
             Val::Map(_) => "map",
             Val::String(_) => "string",
             Val::Record(_) => "record",
@@ -824,6 +825,16 @@ impl PartialEq for Val {
             (Self::Char(_), _) => false,
             (Self::String(l), Self::String(r)) => l == r,
             (Self::String(_), _) => false,
+            (Self::PackedList(l), Self::PackedList(r)) => {
+                // Differing bytes can still be equal, e.g. two NaN payloads.
+                (l.element_type() == r.element_type() && l.bytes() == r.bytes())
+                    || l.iter().eq(r.iter())
+            }
+            (Self::PackedList(l), Self::List(r)) | (Self::List(r), Self::PackedList(l)) => {
+                let items = l.iter();
+                items.len() == r.len() && items.zip(r).all(|(a, b)| a == *b)
+            }
+            (Self::PackedList(_), _) => false,
             (Self::List(l), Self::List(r)) => l == r,
             (Self::List(_), _) => false,
             (Self::Map(l), Self::Map(r)) => l == r,
@@ -1019,19 +1030,29 @@ fn load_list(cx: &mut LiftContext<'_>, ty: TypeListIndex, ptr: usize, len: usize
     let elem = cx.types[ty].element;
     let abi = cx.types.canonical_abi(&elem);
     let element_size = usize::try_from(abi.size32).unwrap();
-    let element_alignment = abi.align32;
-
-    match len
+    let end = len
         .checked_mul(element_size)
-        .and_then(|len| ptr.checked_add(len))
-    {
-        Some(n) if n <= cx.memory().len() => cx.consume_fuel_array(len, size_of::<Val>())?,
-        _ => bail!("list pointer/length out of bounds of memory"),
-    }
-    if ptr % usize::try_from(element_alignment)? != 0 {
+        .and_then(|size| ptr.checked_add(size))
+        .filter(|&end| end <= cx.memory().len())
+        .ok_or_else(|| crate::format_err!("list pointer/length out of bounds of memory"))?;
+    if ptr % usize::try_from(abi.align32)? != 0 {
         bail!("list pointer is not aligned")
     }
 
+    if cx.packed_lists {
+        let ty = Type::from(&elem, &cx.instance_type());
+        if ty.packed_size().is_some() {
+            cx.consume_fuel(end - ptr)?;
+            let mut bytes: Vec<u8> = TryVec::with_capacity(end - ptr)?.into();
+            bytes.extend_from_slice(&cx.memory()[ptr..end]);
+            return Ok(Val::PackedList(PackedList::from_validated(
+                ty,
+                bytes.into(),
+            )));
+        }
+    }
+
+    cx.consume_fuel_array(len, size_of::<Val>())?;
     let vals = (0..len).map(|index| {
         Val::load(
             cx,
@@ -1157,9 +1178,25 @@ fn lift_variant(
 fn lower_list<T>(
     cx: &mut LowerContext<'_, T>,
     element_type: InterfaceType,
-    items: &[Val],
+    list: &Val,
 ) -> Result<(usize, usize)> {
     let abi = cx.types.canonical_abi(&element_type);
+    let items = match list {
+        Val::PackedList(items) => {
+            ensure!(
+                items.element_type() == &Type::from(&element_type, &cx.instance_type()),
+                "type mismatch: expected list of {}, found list of {:?}",
+                desc(&element_type),
+                items.element_type(),
+            );
+            let bytes = items.bytes();
+            let ptr = cx.realloc(0, 0, abi.align32, bytes.len())?;
+            cx.slice_range_mut(ptr, bytes.len()).copy_from_slice(bytes);
+            return Ok((ptr, bytes.len() / abi.size32 as usize));
+        }
+        Val::List(items) => items,
+        _ => bail!("type mismatch: expected list, found {}", list.desc()),
+    };
     let elt_size = usize::try_from(abi.size32)?;
     let elt_align = abi.align32;
     let size = items

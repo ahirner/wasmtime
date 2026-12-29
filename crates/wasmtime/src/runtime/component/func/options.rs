@@ -368,6 +368,7 @@ impl<'a, T: 'static> LowerContext<'a, T> {
 #[doc(hidden)]
 pub struct LiftContext<'a> {
     store_id: StoreId,
+    pub(crate) packed_lists: bool,
     current_scope: Option<CurrentScope>,
     /// Like lowering, lifting always has options configured.
     options: OptionsIndex,
@@ -403,6 +404,7 @@ impl<'a> LiftContext<'a> {
         instance_handle: Instance,
     ) -> Result<LiftContext<'a>> {
         let store_id = store.id();
+        let packed_lists = store.engine().config().component_model_packed_lists;
         let hostcall_fuel = store.hostcall_fuel();
         let current_scope = store.current_scope()?;
 
@@ -429,6 +431,7 @@ impl<'a> LiftContext<'a> {
 
         Ok(LiftContext {
             store_id,
+            packed_lists,
             current_scope,
             memory,
             options,

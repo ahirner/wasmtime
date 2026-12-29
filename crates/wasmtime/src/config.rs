@@ -169,6 +169,8 @@ pub struct Config {
     pub(crate) enabled_features: WasmFeatures,
     /// Same as `enabled_features`, but for those that are explicitly disabled.
     pub(crate) disabled_features: WasmFeatures,
+    #[cfg(feature = "component-model")]
+    pub(crate) component_model_packed_lists: bool,
     pub(crate) wasm_backtrace_details_env_used: bool,
     pub(crate) wasm_backtrace_max_frames: Option<NonZeroUsize>,
     pub(crate) native_unwind_info: Option<bool>,
@@ -279,6 +281,8 @@ impl Config {
             // 1` forces this), or at least it passed when this change was
             // committed.
             max_wasm_stack: 512 * 1024,
+            #[cfg(feature = "component-model")]
+            component_model_packed_lists: false,
             wasm_backtrace_details_env_used: false,
             wasm_backtrace_max_frames: Some(DEFAULT_WASM_BACKTRACE_MAX_FRAMES),
             native_unwind_info: None,
@@ -1370,6 +1374,24 @@ impl Config {
     /// [proposal]: https://github.com/webassembly/stack-switching
     pub fn wasm_stack_switching(&mut self, enable: bool) -> &mut Self {
         self.wasm_features(WasmFeatures::STACK_SWITCHING, enable);
+        self
+    }
+
+    /// Selects compact storage for lists of numeric values lifted by the
+    /// dynamic component API.
+    ///
+    /// By default every list is lifted as [`Val::List`](crate::component::Val::List).
+    /// When enabled, lists whose elements support
+    /// [`PackedList`](crate::component::PackedList) are lifted in that format,
+    /// including lists nested inside other values. This affects both component
+    /// results and arguments to host functions. Host call fuel accounts for the
+    /// size of the elements in the chosen representation.
+    ///
+    /// Both representations can be passed to components regardless of this
+    /// setting. Typed calls are unaffected.
+    #[cfg(feature = "component-model")]
+    pub fn component_model_packed_lists(&mut self, enable: bool) -> &mut Self {
+        self.component_model_packed_lists = enable;
         self
     }
 
