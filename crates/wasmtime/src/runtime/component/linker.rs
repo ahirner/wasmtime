@@ -634,7 +634,8 @@ fn drop_val<T>(mut store: StoreContextMut<'_, T>, val: &Val) -> Result<()> {
         // ownership of a handle, so there is nothing to drop.
         Val::ErrorContext(_) => {}
 
-        Val::Bool(_)
+        Val::PackedList(_)
+        | Val::Bool(_)
         | Val::S8(_)
         | Val::U8(_)
         | Val::S16(_)

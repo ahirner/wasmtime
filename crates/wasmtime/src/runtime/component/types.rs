@@ -802,6 +802,35 @@ pub enum Type {
 }
 
 impl Type {
+    // All bit patterns must be valid and all bytes must belong to fields.
+    // In particular, never forward padding from one guest to another.
+    pub(crate) fn packed_size(&self) -> Option<usize> {
+        let (size, abi) = match self {
+            Self::S8 | Self::U8 => return Some(1),
+            Self::S16 | Self::U16 => return Some(2),
+            Self::S32 | Self::U32 | Self::Float32 => return Some(4),
+            Self::S64 | Self::U64 | Self::Float64 => return Some(8),
+            Self::Record(r) => {
+                let size = r
+                    .fields()
+                    .try_fold(0usize, |n, f| n.checked_add(f.ty.packed_size()?))?;
+                (size, &r.0.types[r.0.index].abi)
+            }
+            Self::Tuple(t) => {
+                let size = t
+                    .types()
+                    .try_fold(0usize, |n, ty| n.checked_add(ty.packed_size()?))?;
+                (size, &t.0.types[t.0.index].abi)
+            }
+            Self::FixedLengthList(l) => {
+                let size = l.ty().packed_size()?.checked_mul(l.len() as usize)?;
+                (size, &l.0.types[l.0.index].abi)
+            }
+            _ => return None,
+        };
+        (size != 0 && size == abi.size32 as usize).then_some(size)
+    }
+
     /// Retrieve the inner [`List`] of a [`Type::List`].
     ///
     /// # Panics

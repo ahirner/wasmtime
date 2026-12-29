@@ -240,6 +240,7 @@ all-arch = ["wasmtime-cranelift?/all-arch", "wasmtime-winch?/all-arch", "pulley"
 # in-progress, buggy, and incomplete. This is primarily here for internal
 # testing purposes.
 component-model = [
+  "dep:bytes",
   "wasmtime-environ/component-model",
   "dep:wasmtime-component-macro",
   "dep:wasmtime-component-util",

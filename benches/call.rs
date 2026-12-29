@@ -514,6 +514,61 @@ mod component {
     pub fn measure_execution_time(c: &mut Criterion) {
         host_to_wasm(c);
         wasm_to_host(c);
+        list_roundtrip(c);
+    }
+
+    fn list_roundtrip(c: &mut Criterion) {
+        use wasmtime::component::{Linker, PackedList, Val};
+
+        const SIZE: usize = 64 * 1024;
+        let mut group = c.benchmark_group("component/list-roundtrip");
+        group.throughput(criterion::Throughput::Bytes(SIZE as u64));
+
+        for (name, ty) in [("bytes", "u8"), ("points", "(tuple float32 float32)")] {
+            // The input is the only allocation. Reuse its address on each call.
+            let wat = format!(
+                r#"
+                (component
+                    (core module $m
+                        (memory (export "memory") 2)
+                        (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+                            i32.const 16)
+                        (func (export "echo") (param i32 i32) (result i32)
+                            (i32.store (i32.const 0) (local.get 0))
+                            (i32.store (i32.const 4) (local.get 1))
+                            i32.const 0))
+                    (core instance $i (instantiate $m))
+                    (func (export "echo") (param "x" (list {ty})) (result (list {ty}))
+                        (canon lift (core func $i "echo") (memory (core memory $i "memory"))
+                            (realloc (core func $i "realloc")))))
+            "#
+            );
+            for (mode, packed) in [("expanded", false), ("packed", true)] {
+                let engine =
+                    Engine::new(Config::new().component_model_packed_lists(packed)).unwrap();
+                let mut store = Store::new(&engine, ());
+                let component = Component::new(&engine, &wat).unwrap();
+                let instance = Linker::new(&engine)
+                    .instantiate(&mut store, &component)
+                    .unwrap();
+                let f = instance.get_func(&mut store, "echo").unwrap();
+                let (_, param) = f.ty(&store).params().next().unwrap();
+                let list = PackedList::new(param.unwrap_list().ty(), vec![42; SIZE]).unwrap();
+                let args = [if packed {
+                    Val::PackedList(list)
+                } else {
+                    Val::List(list.iter().collect())
+                }];
+                let mut results = [Val::Bool(false)];
+                f.call(&mut store, &args, &mut results).unwrap();
+                assert_eq!(args, results);
+
+                group.bench_function(format!("{name}/{mode}"), |b| {
+                    b.iter(|| f.call(&mut store, &args, &mut results).unwrap());
+                });
+            }
+        }
+        group.finish();
     }
 
     trait ToComponentVal {

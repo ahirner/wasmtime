@@ -139,7 +139,7 @@ pub use self::resource_table::{
 };
 pub use self::resources::{Resource, ResourceAny, ResourceDynamic};
 pub use self::types::{ResourceType, Type};
-pub use self::values::Val;
+pub use self::values::{PackedList, Val};
 
 pub(crate) use self::instance::RuntimeImport;
 pub(crate) use self::resources::HostResourceData;

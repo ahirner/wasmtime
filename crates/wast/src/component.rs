@@ -1,5 +1,6 @@
 use crate::core;
 use json_from_wast::{ComponentConst, FloatConst};
+use std::borrow::Borrow;
 use std::collections::BTreeSet;
 use std::fmt::Debug;
 use wasmtime::{Result, bail, error::Context as _};
@@ -66,6 +67,20 @@ fn payload_val(v: Option<&ComponentConst<'_>>) -> Result<Option<Box<Val>>> {
     }
 }
 
+fn match_list(
+    expected: &[ComponentConst<'_>],
+    actual: impl ExactSizeIterator<Item = impl Borrow<Val>>,
+) -> Result<()> {
+    if expected.len() != actual.len() {
+        bail!("expected {} values got {}", expected.len(), actual.len());
+    }
+    for (i, (expected, actual)) in expected.iter().zip(actual).enumerate() {
+        match_val(expected, actual.borrow())
+            .with_context(|| format!("failed to match list element {i}"))?;
+    }
+    Ok(())
+}
+
 pub fn match_val(expected: &ComponentConst<'_>, actual: &Val) -> Result<()> {
     match expected {
         ComponentConst::Bool(e) => match actual {
@@ -125,16 +140,8 @@ pub fn match_val(expected: &ComponentConst<'_>, actual: &Val) -> Result<()> {
             _ => mismatch(expected, actual),
         },
         ComponentConst::List(e) => match actual {
-            Val::List(a) => {
-                if e.len() != a.len() {
-                    bail!("expected {} values got {}", e.len(), a.len());
-                }
-                for (i, (expected, actual)) in e.iter().zip(a.iter()).enumerate() {
-                    match_val(expected, actual)
-                        .with_context(|| format!("failed to match list element {i}"))?;
-                }
-                Ok(())
-            }
+            Val::List(a) => match_list(e, a.iter()),
+            Val::PackedList(a) => match_list(e, a.iter()),
             _ => mismatch(expected, actual),
         },
         ComponentConst::Record(e) => match actual {
@@ -309,7 +316,7 @@ fn mismatch(expected: &ComponentConst<'_>, actual: &Val) -> Result<()> {
         Val::Float64(..) => "f64",
         Val::Char(..) => "char",
         Val::String(..) => "string",
-        Val::List(..) => "list",
+        Val::List(..) | Val::PackedList(..) => "list",
         Val::Record(..) => "record",
         Val::Tuple(..) => "tuple",
         Val::Enum(..) => "enum",

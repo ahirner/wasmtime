@@ -3,7 +3,7 @@
 use super::{Param, Type, make_echo_component, make_echo_component_with_params};
 use wasmtime::Result;
 use wasmtime::component::types::{self, Case, ComponentItem, Field};
-use wasmtime::component::{Component, Linker, ResourceType, Val};
+use wasmtime::component::{Component, Linker, PackedList, ResourceType, Val};
 use wasmtime::{Module, Store};
 use wasmtime_component_util::REALLOC_AND_FREE;
 
@@ -117,6 +117,87 @@ fn lists() -> Result<()> {
     let err = func.call(&mut store, &[err], &mut output).unwrap_err();
     assert!(err.to_string().contains("type mismatch"), "{err}");
 
+    Ok(())
+}
+
+#[test]
+fn packed_lists() -> Result<()> {
+    let wat = make_echo_component(
+        r#"
+            (type $item' (record (field "xy" (tuple s16 u16)) (field "z" float32)))
+            (export $item "item" (type $item'))
+            (type $Foo' (list (list $item)))
+        "#,
+        8,
+    );
+    let nan = 0x7fc0_0042u32;
+    let bytes = [0xff, 0xff, 42, 0, 0x42, 0, 0xc0, 0x7f];
+    let expanded = Val::List(vec![Val::List(vec![Val::Record(vec![
+        ("xy".into(), Val::Tuple(vec![Val::S16(-1), Val::U16(42)])),
+        ("z".into(), Val::Float32(f32::from_bits(nan))),
+    ])])]);
+
+    for packed in [false, true] {
+        let engine = wasmtime::Engine::new(super::config().component_model_packed_lists(packed))?;
+        let mut store = Store::new(&engine, ());
+        let component = Component::new(&engine, &wat)?;
+        let instance = Linker::new(&engine).instantiate(&mut store, &component)?;
+        let func = instance.get_func(&mut store, "echo").unwrap();
+        let (_, ty) = func.ty(&store).params().next().unwrap();
+        let element = ty.unwrap_list().ty().unwrap_list().ty();
+        let buffer = bytes.to_vec();
+        let ptr = buffer.as_ptr();
+        let list = PackedList::new(element, buffer)?;
+        assert_eq!(list.clone().bytes().as_ptr(), ptr);
+        let input = Val::List(vec![Val::PackedList(list)]);
+        let mut output = [Val::Bool(false)];
+        for value in [input, expanded.clone()] {
+            func.call(&mut store, &[value], &mut output)?;
+            assert_eq!(output[0], expanded);
+            let Val::List(rows) = &output[0] else {
+                panic!()
+            };
+            match &rows[0] {
+                Val::PackedList(list) if packed => assert_eq!(list.bytes().as_ref(), bytes),
+                Val::List(_) if !packed => {}
+                _ => panic!(),
+            }
+        }
+
+        // Even an empty buffer must match the declared element type.
+        let wrong = PackedList::new(types::Type::U64, vec![])?;
+        let input = Val::List(vec![Val::PackedList(wrong)]);
+        let err = func.call(&mut store, &[input], &mut output).unwrap_err();
+        assert!(err.to_string().contains("type mismatch"), "{err}");
+    }
+    Ok(())
+}
+
+#[test]
+fn packed_list_layout() -> Result<()> {
+    assert!(PackedList::new(types::Type::U32, vec![0; 5]).is_err());
+    let engine = wasmtime::Engine::new(super::config().component_model_packed_lists(true))?;
+    let mut store = Store::new(&engine, ());
+    for element in [
+        "char",
+        "bool",
+        "string",
+        "(tuple u8 u32)",
+        "(tuple u32 u8)",
+        "(tuple u32 (list u8))",
+    ] {
+        let component = Component::new(
+            &engine,
+            make_echo_component(&format!("(list {element})"), 8),
+        )?;
+        let instance = Linker::new(&engine).instantiate(&mut store, &component)?;
+        let func = instance.get_func(&mut store, "echo").unwrap();
+        let (_, ty) = func.ty(&store).params().next().unwrap();
+        assert!(PackedList::new(ty.unwrap_list().ty(), vec![]).is_err());
+        let mut output = [Val::Bool(false)];
+        func.call(&mut store, &[Val::List(vec![])], &mut output)?;
+        assert!(matches!(output[0], Val::List(_)));
+    }
     Ok(())
 }
 
